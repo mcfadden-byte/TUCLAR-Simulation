@@ -203,7 +203,7 @@ class Environment:
                 self.target_locations.append(TargetLocation(random.uniform(-area_size_m, area_size_m), random.uniform(-area_size_m, area_size_m)))
             case 1:
                 self._spawn_targets({
-                    TargetType.EXCLUSIVE: random.randint(2, 5),
+                    TargetType.EXCLUSIVE: random.randint(8, 16),
                     TargetType.JOINT: random.randint(1, 4),
                     TargetType.SEQUENTIAL: random.randint(2, 4),
                 })

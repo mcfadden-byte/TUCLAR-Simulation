@@ -1127,7 +1127,7 @@ class AgentHandler:
         for idx, mate in enumerate(self.agents):
             if idx == agent_index or mate.inaction:
                 continue
-            if self.environment.sensing_down:
+            if self.environment.sensing_down or (not OBSERVATION):
                 seen[idx] = "sensor_failure"
                 continue
             if not self.environment.has_line_of_sight(me.location, mate.location):
