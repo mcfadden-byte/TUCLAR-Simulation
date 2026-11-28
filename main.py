@@ -9,6 +9,7 @@ import os
 import queue
 import random
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -377,27 +378,15 @@ def enable_osm_cache():
 
 
 def append_summary(main_path, run_path):
-    """Merge one run's summary file into the shared summary_log.csv. Only the parent calls this, so
-    there is a single writer. If the columns differ from the existing file, it is moved aside as usual."""
+    """Merge one run's summary file into the shared summary_log.csv. Rows are appended under a lock, so this is
+    safe even when several batches (separate jobs) merge into the same file at once."""
     with open(run_path, newline="") as f:
         rows = list(csv.reader(f))
     if len(rows) < 2:
         return
     header, data = rows[0], rows[1:]
-    os.makedirs(os.path.dirname(main_path) or ".", exist_ok=True)
-    if os.path.exists(main_path):
-        with open(main_path, newline="") as f:
-            existing = next(csv.reader(f), None)
-        if existing != header:
-            backup = f"{main_path}.{int(time.time())}.bak"
-            os.rename(main_path, backup)
-            print(f"Summary log columns changed; old log moved to {backup}")
-    is_new = not os.path.exists(main_path)
-    with open(main_path, "a", newline="") as f:
-        writer = csv.writer(f)
-        if is_new:
-            writer.writerow(header)
-        writer.writerows(data)
+    for row in data:
+        agent_mod.append_summary_row(main_path, header, row)
 
 
 def _run_worker(task):
@@ -408,6 +397,8 @@ def _run_worker(task):
     out = open(os.path.join(run_dir, "output.txt"), "w", buffering=1)
     sys.stdout = sys.stderr = out
     summary_path = os.path.join(run_dir, "summary_log.csv")
+    if os.path.exists(summary_path):      # never merge rows left behind by an earlier run in this folder
+        os.remove(summary_path)
     try:
         # Forked workers inherit the parent's random state: without this every unseeded run would be identical
         if seed is None:
@@ -520,12 +511,20 @@ def parse_args():
                              "run i uses line i as its scenario seed. Cannot be combined with --seed")
     parser.add_argument("--parallel", type=int, default=PARALLEL,
                         help="simulations to run at once; above 1 runs headless, one process per run")
-    parser.add_argument("--planner", choices=["llm", "htn_llm", "hybrid"], default=None,
+    parser.add_argument("--planner", choices=["llm", "htn_llm", "hybrid", "htn"], default=None,
                         help="planning style (PLANNER_MODE in agent.py); default: the value in agent.py")
     parser.add_argument("--htn-backend", choices=["astar", "hierarchical"], default=None,
                         help="HTN planner used by htn_llm and hybrid (HTN_BACKEND in agent.py)")
     parser.add_argument("--comms-quality", type=_unit_interval, default=None,
                         help="chance (0-1) that a message a drone sends gets through, for every drone")
+    parser.add_argument("--llm-framing", choices=["coverage", "teammate"], default=None,
+                        help="hybrid mode: what the LLM is asked. coverage = does each target already have enough "
+                             "drones heading to it; teammate = what is each silent teammate doing (HYBRID_LLM_FRAMING)")
+    parser.add_argument("--message-limit", type=_positive_int, default=None,
+                        help="longest message (characters) a drone may send; default: no limit. Attempts over "
+                             "the limit are counted in the summary log")
+    parser.add_argument("--message-overflow", choices=["truncate", "drop"], default=None,
+                        help="what happens to an over-limit message: cut to the limit, or never delivered")
     return parser.parse_args()
 
 
@@ -575,6 +574,13 @@ def describe_seeds(run_seeds):
     return f"{len(run_seeds)} different seeds ({shown}{', ...' if len(run_seeds) > 5 else ''})"
 
 
+def _positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text} is not a positive integer")
+    return value
+
+
 def _unit_interval(text):
     value = float(text)
     if not 0.0 <= value <= 1.0:
@@ -589,9 +595,21 @@ def apply_agent_settings(args):
         agent_mod.PLANNER_MODE = args.planner
     if args.htn_backend is not None:
         agent_mod.HTN_BACKEND = args.htn_backend
+    if args.message_limit is not None:
+        agent_mod.MESSAGE_MAX_CHARS = args.message_limit
+    if args.message_overflow is not None:
+        agent_mod.MESSAGE_OVERFLOW = args.message_overflow
+    if args.llm_framing is not None:
+        agent_mod.HYBRID_LLM_FRAMING = args.llm_framing
     if args.comms_quality is not None:
         DRONE_OVERRIDES["comms_quality"] = args.comms_quality
+    print(f"Messages: limit={agent_mod.MESSAGE_MAX_CHARS}, overflow={agent_mod.MESSAGE_OVERFLOW}")
+    if agent_mod.PLANNER_MODE in ("hybrid", "htn"):
+        llm_on = agent_mod.HYBRID_USE_LLM and agent_mod.PLANNER_MODE != "htn"
+        print(f"Hybrid pipeline: llm={'on' if llm_on else 'OFF'}, "
+              f"messages={'on' if agent_mod.HYBRID_USE_MESSAGES else 'OFF'}")
     print(f"Settings: planner={agent_mod.PLANNER_MODE}, htn_backend={agent_mod.HTN_BACKEND}, "
+          f"llm_framing={agent_mod.HYBRID_LLM_FRAMING}, "
           f"comms_quality={DRONE_OVERRIDES.get('comms_quality', DroneParams().comms_quality)}")
 
 
@@ -599,7 +617,7 @@ if __name__ == "__main__":
     args = parse_args()
     apply_agent_settings(args)
     run_seeds = resolve_run_seeds(args)
-    session = time.strftime("%Y%m%d_%H%M%S")
+    session = time.strftime("%Y%m%d_%H%M%S") + f"_{socket.gethostname()}_{os.getpid()}"
     if args.parallel > 1:
         if RECORD:
             print("NOTE: RECORD is ignored in parallel mode (no map to record); each run still saves output.txt.")

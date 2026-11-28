@@ -1,4 +1,5 @@
 import csv
+import io
 import json
 import os
 import random
@@ -65,6 +66,7 @@ SHOW_TARGET_COORDS = False    # tell each agent every pending target's X/Y and d
 #   "llm" llm only, no deterministic planning.
 #   "hybrid"    A* planner chooses every action; the LLM only forms beliefs about silent teammates;
 #               drones share claims/findings through a structured message codebook (hybrid_planner.py).
+#   "htn"       the hybrid pipeline (HTN planner + codebook messages) with the LLM switched off entirely.
 PLANNER_MODE = "llm"
 HTN_TIME_BUDGET_SECONDS = 15  # real-world seconds per drone, from its first HTN decision
 # Which planner decides the actions in "htn_llm" and "hybrid" modes:
@@ -74,14 +76,22 @@ HTN_BACKEND = "hierarchical"
 HTN_ENFORCE_HORIZON = True    # hierarchical only: a plan must leave time to fly home before MAX_ROUNDS
 HTN_HOLD_COST = 1.0           # hierarchical only: cost (rounds) of holding at a Joint target without a partner
 
+# Messages: how long a drone's message may be. Over-limit attempts are counted (messages_over_limit in the
+# summary log) and then handled according to MESSAGE_OVERFLOW.
+MESSAGE_MAX_CHARS = 100       # longest message in characters; None = no limit
+MESSAGE_OVERFLOW = "truncate"  # an over-limit message is cut to the limit ("truncate") or never delivered ("drop")
+HYBRID_FIT_MESSAGES = True     # hybrid/htn: leave type(T,K) findings out so the message fits the limit, instead of overflowing
+
 # Hybrid planner settings (used when PLANNER_MODE == "hybrid"). Switching use_llm / use_messages off
 # separately gives the reasoning-only, communication-only and neither ablations.
-HYBRID_USE_LLM = False                 # LLM beliefs about silent teammates
+HYBRID_USE_LLM = True                 # LLM beliefs about silent teammates
 HYBRID_USE_MESSAGES = True            # read and send codebook messages (claim(T), type(T,K), idle)
 HYBRID_SHARE_TYPES = True             # include type(T,K) findings in messages and accept them from teammates
 HYBRID_BELIEF_TTL = 10                # rounds before an LLM belief lapses
 HYBRID_MEMORY_TTL = 10                # rounds before a stale last-known claim is dropped (stops phantom claims)
 HYBRID_STALE_FALLBACK = "last_known"  # when no fresh info and no LLM belief: "last_known" or "none"
+HYBRID_LLM_FRAMING = "coverage"       # "coverage": LLM judges if each target already has enough drones heading to it
+                                      # "teammate": LLM guesses what each silent teammate is heading to (the old way)
 HYBRID_PRINT_BELIEFS = False          # print each belief query's raw LLM output and parsed reply (None = timeout or unparseable)
 HYBRID_COLOR_BELIEFS = True           # color the printed beliefs: green = matches what the teammate is doing, red = wrong, yellow = invalid
 
@@ -169,6 +179,58 @@ SYSTEM_PROMPTS = {"short": SYSTEM_PROMPT_SHORT, "framework": SYSTEM_PROMPT_FRAME
 HOME = [0, 0, 0]
 
 
+def uses_hybrid_pipeline():
+    """'hybrid' and 'htn' both run the hybrid planner (HTN + codebook messages + beliefs); 'htn' never calls an LLM."""
+    return PLANNER_MODE in ("hybrid", "htn")
+
+
+def append_summary_row(path, header, row, lock_timeout=300.0):
+    """Append one row to the summary CSV so that many processes (or jobs on different nodes) can write the same file
+    without losing, duplicating or interleaving rows. A directory next to the file is the lock (mkdir is atomic on
+    local and network filesystems). The file is opened only after the lock is held, so every writer sees the latest
+    contents, and is closed before the lock is released."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    lock = path + ".lock"
+    deadline = time.time() + lock_timeout
+    jitter = random.SystemRandom()          # not the global generator: that one is seeded for reproducible runs
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(lock) > 60:     # left behind by a writer that crashed
+                    os.rmdir(lock)
+                    continue
+            except OSError:
+                pass
+            if time.time() > deadline:
+                raise TimeoutError(f"could not lock {path} for writing")
+            time.sleep(jitter.uniform(0.02, 0.1))
+    try:
+        if os.path.exists(path):
+            with open(path, newline="") as f:
+                existing = next(csv.reader(f), None)
+            if existing != header:                              # columns changed: keep the old file aside
+                backup = f"{path}.{int(time.time())}.{os.getpid()}.bak"   # unique, so a backup is never overwritten
+                os.rename(path, backup)
+                print(f"Summary log columns changed; old log moved to {backup}")
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        if not os.path.exists(path):
+            writer.writerow(header)
+        writer.writerow(row)
+        with open(path, "a", newline="") as f:
+            f.write(buffer.getvalue())
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        try:
+            os.rmdir(lock)
+        except OSError:
+            pass
+
+
 def make_htn_planner():
     """A fresh per-drone planner for the configured HTN_BACKEND."""
     if HTN_BACKEND == "astar":
@@ -254,6 +316,24 @@ def build_schema():
         "additionalProperties": False,
     }
 
+def build_coverage_schema(targets):
+    """Schema for a coverage query: one true/false entry per target being judged."""
+    return {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "maxLength": 300},
+            "covered": {
+                "type": "object",
+                "properties": {str(t): {"type": "boolean"} for t in targets},
+                "required": [str(t) for t in targets],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["reason", "covered"],
+        "additionalProperties": False,
+    }
+
+
 def build_belief_schema(teammates):
     """Schema for a belief query: one entry per silent teammate, each a target index or null (idle).
     Needed because _create otherwise forces every reply into the action schema, which has no room for beliefs."""
@@ -302,20 +382,27 @@ class Agent:
 
         self.htn = make_htn_planner()
         self.hybrid = HybridPlanner(agent_index, HTN_TIME_BUDGET_SECONDS, HybridConfig(
-            use_llm=HYBRID_USE_LLM,
+            use_llm=HYBRID_USE_LLM and PLANNER_MODE != "htn",
             use_messages=HYBRID_USE_MESSAGES,
             share_types=HYBRID_SHARE_TYPES,
             belief_ttl=HYBRID_BELIEF_TTL,
             memory_ttl=HYBRID_MEMORY_TTL,
+            framing=HYBRID_LLM_FRAMING,
             stale_fallback=HYBRID_STALE_FALLBACK,
             show_target_coords=SHOW_TARGET_COORDS,
             show_own_location=SHOW_OWN_LOCATION,
+            message_max_chars=MESSAGE_MAX_CHARS if HYBRID_FIT_MESSAGES else None,
         ), planner=self.htn)
         self.last_raw = {}      # raw output of the latest query_json call
         self.belief_hits = {}   # belief source -> [correct, total]; scored against ground truth, logging only
         self.delegated = False
         self.plan_times = []
         self.fallbacks = 0
+        self.messages_attempted = 0     # messages this drone tried to send
+        self.messages_over_limit = 0    # ...of which longer than MESSAGE_MAX_CHARS
+        self.message_chars_attempted = 0  # total length of everything it wrote
+        self.messages_sent = 0          # messages that went out (not dropped for being over the limit)
+        self.message_chars_sent = 0     # total length of what went out, after truncation
 
         p = params or DroneParams()
         self.comms_quality = p.comms_quality
@@ -527,6 +614,10 @@ class AgentHandler:
             who = "any drone has" if TARGET_TYPE_VISIBILITY == "any_visit" else "you have"
             self.system_prompt += (f"\nNOTE: A target's type is shown as \"type unknown\" until {who} visited it, so you may not know how many drones it needs.\n")
 
+        if MESSAGE_MAX_CHARS is not None:
+            fate = "dropped and never delivered" if MESSAGE_OVERFLOW == "drop" else "cut off"
+            self.system_prompt += f"\nNOTE: Messages are limited to {MESSAGE_MAX_CHARS} characters; a longer message is {fate}.\n"
+
         if scenario == 1 and self.environment.vision_obstacles:
             self.system_prompt += ("\nNOTE: Obstacles may block line of sight between drones. If line of sight to a teammate is blocked, you cannot see which target they are heading to. Radio messages are unaffected.\n")
 
@@ -612,7 +703,9 @@ class AgentHandler:
           "num_exclusive", "num_joint", "num_sequential", "num_targets", "num_vision_obstacles", "area_size", "agent_speed",
           "num_llm_calls", "timeout_rate", "invalid_json_rate", "failed_inference_chance", "type_visibility",
           "rule_ns_per_drone_round", "htn_avg_plan_s", "htn_fallback_rate", "comms_distance", "schedule",
-          "hybrid_config", "belief_queries", "belief_acc_msg", "belief_acc_obs", "belief_acc_llm", "belief_acc_memory", "htn_backend", "seed"]
+          "hybrid_config", "belief_queries", "belief_acc_msg", "belief_acc_obs", "belief_acc_llm", "belief_acc_memory", "htn_backend", "seed",
+          "message_limit", "messages_attempted", "messages_over_limit",
+          "message_chars_attempted", "avg_message_chars_attempted", "message_chars_sent", "avg_message_chars_sent"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -657,33 +750,24 @@ class AgentHandler:
             self._fallback_rate(),
             self._per_agent("comms_distance"),
             self.environment.SCHEDULE or "",
-            self.agents[0].hybrid.cfg.label() if PLANNER_MODE == "hybrid" else "",
-            sum(a.hybrid.queries for a in self.agents) if PLANNER_MODE == "hybrid" else "",
+            self.agents[0].hybrid.cfg.label() if uses_hybrid_pipeline() else "",
+            sum(a.hybrid.queries for a in self.agents) if uses_hybrid_pipeline() else "",
             self._belief_acc("msg"),
             self._belief_acc("obs"),
             self._belief_acc("llm"),
             self._belief_acc("memory"),
-            HTN_BACKEND if PLANNER_MODE in ("htn_llm", "hybrid") else "",
+            HTN_BACKEND if PLANNER_MODE in ("htn_llm", "hybrid", "htn") else "",
             "" if self.seed is None else self.seed,
+            "" if MESSAGE_MAX_CHARS is None else MESSAGE_MAX_CHARS,
+            sum(a.messages_attempted for a in self.agents),
+            sum(a.messages_over_limit for a in self.agents),
+            sum(a.message_chars_attempted for a in self.agents),
+            self._avg_message_chars("attempted"),
+            sum(a.message_chars_sent for a in self.agents),
+            self._avg_message_chars("sent"),
         ]
 
-        os.makedirs(os.path.dirname(self.summary_log_path) or ".", exist_ok=True)
-
-        # Columns changed since the last run? Keep the old file rather than mixing layouts.
-        if os.path.exists(self.summary_log_path):
-            with open(self.summary_log_path, newline="") as f:
-                existing_header = next(csv.reader(f), None)
-            if existing_header != header:
-                backup = f"{self.summary_log_path}.{int(time.time())}.bak"
-                os.rename(self.summary_log_path, backup)
-                print(f"Summary log columns changed; old log moved to {backup}")
-
-        file_exists = os.path.exists(self.summary_log_path)
-        with open(self.summary_log_path, "a", newline="") as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                writer.writerow(header)
-            writer.writerow(row)
+        append_summary_row(self.summary_log_path, header, row)
 
     def init_log(self):
         header = [f"agent{i}" for i in range(self.num_agents)] + \
@@ -723,7 +807,7 @@ class AgentHandler:
 
         # Decide who should or should not reason this round
         self.teammate_views = {i: self._observe_teammate_targets(i) for i in range(self.num_agents) if not self.agents[i].inaction}
-        if PLANNER_MODE == "hybrid" and self.scenario == 1:
+        if uses_hybrid_pipeline() and self.scenario == 1:
             # Each drone folds this round's messages and observations into its own beliefs (no LLM here)
             for i in self.teammate_views:
                 self.agents[i].hybrid.observe(self._planner_scene(i), self.environment.target_locations)
@@ -758,7 +842,7 @@ class AgentHandler:
         agent = self.agents[agent_index]
         update_message = self.generate_update_message(agent_index)  # always built and printed
 
-        if PLANNER_MODE == "hybrid" and self.scenario == 1:
+        if uses_hybrid_pipeline() and self.scenario == 1:
             self._decide_hybrid(agent_index)
             return
 
@@ -802,8 +886,9 @@ class AgentHandler:
         targets = self.environment.target_locations
         scene = self._planner_scene(agent_index)
 
-        def ask(system_prompt, user_prompt, silent):
-            reply = agent.query_json(system_prompt, user_prompt, key="beliefs", schema=build_belief_schema(silent))
+        def ask(system_prompt, user_prompt, key, ids):
+            schema = build_coverage_schema(ids) if key == "covered" else build_belief_schema(ids)
+            reply = agent.query_json(system_prompt, user_prompt, key=key, schema=schema)
             if HYBRID_PRINT_BELIEFS:
                 raw = agent.last_raw
                 if raw.get("reasoning"):
@@ -834,6 +919,8 @@ class AgentHandler:
     # doing (printing only; ground truth never reaches a planner). Green = correct, red = wrong (with the
     # actual target), yellow = not a legal belief (unknown or inactive teammate, bad value).
     def _format_beliefs(self, agent_index: int, reply):
+        if isinstance(reply, dict) and isinstance(reply.get("covered"), dict):
+            return self._format_coverage(agent_index, reply)
         beliefs = reply.get("beliefs") if isinstance(reply, dict) else None
         if not isinstance(beliefs, dict):
             return str(reply)
@@ -870,6 +957,36 @@ class AgentHandler:
         reason = json.dumps(reply.get("reason", ""))
         return "{" + f'"reason": {reason}, "beliefs": {{' + ", ".join(parts) + "}}"
 
+    # Did the other drones really have enough heading to target t? (ground truth, for printing and logging only)
+    def _actually_covered(self, agent_index: int, t: int):
+        target = self.environment.target_locations[t]
+        heading = sum(1 for j, mate in enumerate(self.agents)
+                      if j != agent_index and not mate.inaction and mate.last_target == t)
+        return heading >= target.required_drones
+
+    # Render a coverage query's parsed reply, each answer checked against reality:
+    # green = correct, red = wrong (with the actual answer), yellow = not a legal answer.
+    def _format_coverage(self, agent_index: int, reply):
+        targets = self.environment.target_locations
+        paint = (lambda code, text: f"\033[{code}m{text}\033[0m") if HYBRID_COLOR_BELIEFS else (lambda code, text: text)
+        parts = []
+        for key, val in reply["covered"].items():
+            entry = f"{json.dumps(str(key))}: {json.dumps(val)}"
+            try:
+                t = int(key)
+                legal = 0 <= t < len(targets) and not targets[t].cleared and isinstance(val, bool)
+            except (TypeError, ValueError):
+                legal = False
+            if not legal:
+                parts.append(paint("33", entry + " (invalid)"))
+                continue
+            actual = self._actually_covered(agent_index, t)
+            if val == actual:
+                parts.append(paint("32", entry))
+            else:
+                parts.append(paint("31", f"{entry} (actual: {'covered' if actual else 'not covered'})"))
+        return "{" + f'"reason": {json.dumps(reply.get("reason", ""))}, "covered": {{' + ", ".join(parts) + "}}"
+
     # Compare the beliefs a drone just planned with against what its teammates are actually doing.
     # Ground truth is read here for logging only and never reaches a planner.
     def _score_beliefs(self, agent_index: int):
@@ -883,6 +1000,12 @@ class AgentHandler:
             hit = live(belief.target) == live(self.agents[j].last_target)
             stat = agent.belief_hits.setdefault(belief.source, [0, 0])
             stat[0] += int(hit)
+            stat[1] += 1
+
+        # LLM coverage judgments the plan used count toward belief_acc_llm
+        for t, judgment in agent.hybrid.last_used_coverage.items():
+            stat = agent.belief_hits.setdefault("llm", [0, 0])
+            stat[0] += int(judgment.covered == self._actually_covered(agent_index, t))
             stat[1] += 1
 
     # Interpret the response, search for which target the agent wants to head toward
@@ -925,10 +1048,21 @@ class AgentHandler:
         else:
             print(f"Agent {agent_index} gave unrecognized action: {action!r}")
 
-        if self.environment.comms_down or random.random() >= agent.comms_quality:
+        # Messages: count every attempt, and every attempt over the size limit
+        message = str(data.get("message", ""))
+        agent.messages_attempted += 1
+        over_limit = MESSAGE_MAX_CHARS is not None and len(message) > MESSAGE_MAX_CHARS
+        agent.message_chars_attempted += len(message)
+        if over_limit:
+            agent.messages_over_limit += 1
+        if not (over_limit and MESSAGE_OVERFLOW == "drop"):
+            agent.messages_sent += 1
+            agent.message_chars_sent += MESSAGE_MAX_CHARS if over_limit else len(message)
+        if (self.environment.comms_down or random.random() >= agent.comms_quality
+                or (over_limit and MESSAGE_OVERFLOW == "drop")):
             agent.displayed_message = "Communication Failure."
         else:
-            agent.displayed_message = data.get("message", "")
+            agent.displayed_message = message[:MESSAGE_MAX_CHARS] if over_limit else message
 
     # Set velocity to go towards the target.
     # TODO: change velocity based on how much time the agent spent thinking?
@@ -1093,7 +1227,7 @@ class AgentHandler:
             return True
 
         # Slots come from the type only if the drone knows it; otherwise use the guess
-        hybrid = PLANNER_MODE == "hybrid"
+        hybrid = uses_hybrid_pipeline()
         known = type_is_known(target, me) or (hybrid and agent.hybrid.type_learned(agent.target_index))
         slots = target.required_drones if known else UNKNOWN_SLOT_GUESS
 
@@ -1197,11 +1331,18 @@ class AgentHandler:
 
     # Fraction of planned-on teammate beliefs from this source that matched what the teammate was doing
     def _belief_acc(self, source):
-        if PLANNER_MODE != "hybrid":
+        if not uses_hybrid_pipeline():
             return ""
         hits = sum(a.belief_hits.get(source, [0, 0])[0] for a in self.agents)
         total = sum(a.belief_hits.get(source, [0, 0])[1] for a in self.agents)
         return "" if not total else f"{hits / total:.4f}"
+
+    # Average message length in characters: "attempted" = as written, "sent" = what went out after the size limit
+    def _avg_message_chars(self, kind):
+        attempted = kind == "attempted"
+        total = sum(a.message_chars_attempted if attempted else a.message_chars_sent for a in self.agents)
+        count = sum(a.messages_attempted if attempted else a.messages_sent for a in self.agents)
+        return "" if not count else f"{total / count:.2f}"
 
     def _fallback_rate(self):
         total = sum(len(a.plan_times) for a in self.agents)
