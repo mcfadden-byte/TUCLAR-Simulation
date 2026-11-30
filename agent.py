@@ -5,6 +5,7 @@ import os
 import random
 import statistics
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 import httpx
@@ -18,6 +19,7 @@ from htn_planner import (
     PlanningBudgetExceeded,
     PlanningFailed,
 )
+import brief as brief_mod
 from hybrid_planner import HybridConfig, HybridPlanner
 
 """
@@ -58,8 +60,8 @@ summary_log_path = os.path.join(LOG_DIR, "summary_log.csv")
 
 # --- Experiment configs
 PROMPT_STYLE = "short"        # "short": message/action  |  "framework": state/role/task/plan/message/action
-SHOW_OWN_LOCATION = False     # tell each agent its own X/Y
-SHOW_TARGET_COORDS = False    # tell each agent every pending target's X/Y and distance
+SHOW_OWN_LOCATION = True      # tell each LLM prompt the drone's own X/Y (the planners always know it)
+SHOW_TARGET_COORDS = True     # tell each LLM prompt every pending target's X/Y and distance (the planners always know them)
 
 # Planner backend (used when PLANNER_MODE == "htn"):
 #   "htn_llm"   determinisitic HTN planning, will delegate to LLM if it takes too long.
@@ -90,10 +92,26 @@ HYBRID_SHARE_TYPES = True             # include type(T,K) findings in messages a
 HYBRID_BELIEF_TTL = 10                # rounds before an LLM belief lapses
 HYBRID_MEMORY_TTL = 10                # rounds before a stale last-known claim is dropped (stops phantom claims)
 HYBRID_STALE_FALLBACK = "last_known"  # when no fresh info and no LLM belief: "last_known" or "none"
-HYBRID_LLM_FRAMING = "coverage"       # "coverage": LLM judges if each target already has enough drones heading to it
+HYBRID_LLM_FRAMING = "node"           # "node": LLM answers specific blanks (cover_T, type_T), only when an answer could change the move
+                                      # "coverage": LLM judges if each target already has enough drones heading to it
                                       # "teammate": LLM guesses what each silent teammate is heading to (the old way)
-HYBRID_PRINT_BELIEFS = False          # print each belief query's raw LLM output and parsed reply (None = timeout or unparseable)
+HYBRID_PRINT_BELIEFS = True           # print each belief query's raw LLM output and parsed reply (None = timeout or unparseable)
 HYBRID_COLOR_BELIEFS = True           # color the printed beliefs: green = matches what the teammate is doing, red = wrong, yellow = invalid
+
+
+# Fairness and diagnostics
+SLOT_RULE = "sector"          # hybrid/htn: teammates nobody has news of get a share of the open slots by bearing from
+                              # the base, so identical planners don't fly as one pack ("none" = the old behavior)
+TYPE_PRIOR = "auto"           # where unknown target types are estimated from: "auto" (the LLM reads the mission brief
+                              # when the LLM is on, else none), "none", "llm", "rule" (the brief's rule applied
+                              # exactly, no LLM) or "oracle" (true types)
+NODE_MAX_PROBES = 6           # node framing: blanks checked per decision for whether their answer could change the move
+NODE_PROBE_BUDGET_S = 0.5     # node framing: planning time for each of those checks
+HOLD_TIMEOUT_ROUNDS = 15      # hybrid/htn: a drone waiting alone at a target this long, with no news of a partner
+                              # coming, sets it aside (0 = wait forever, the old behavior)
+HOLD_COOLDOWN_ROUNDS = 30     # ...for this many rounds
+BRIEF_WORKSHEET = True        # launch brief read: the LLM lists which sites each group of the brief picks out (in
+                              # its reply's reason field) before answering; written working, not thinking mode
 
 
 ## Obstacles and other complications
@@ -182,6 +200,33 @@ HOME = [0, 0, 0]
 def uses_hybrid_pipeline():
     """'hybrid' and 'htn' both run the hybrid planner (HTN + codebook messages + beliefs); 'htn' never calls an LLM."""
     return PLANNER_MODE in ("hybrid", "htn")
+
+
+def resolve_type_prior():
+    """The type prior in force: TYPE_PRIOR, where "auto" means the LLM reads the brief whenever the LLM is on."""
+    if TYPE_PRIOR != "auto":
+        return TYPE_PRIOR
+    return "llm" if uses_hybrid_pipeline() and HYBRID_USE_LLM and PLANNER_MODE != "htn" else "none"
+
+
+def build_node_schema(ids):
+    """Reply schema for node-level questions: cover_T -> yes/no/unknown, type_T -> 1/2/3/unknown."""
+    return {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "maxLength": 5000},
+            "answers": {
+                "type": "object",
+                "properties": {q: {"type": "string",
+                                   "enum": ["yes", "no", "unknown"] if q.startswith("cover_") else ["1", "2", "3", "unknown"]}
+                               for q in ids},
+                "required": list(ids),
+                "additionalProperties": False,
+            },
+        },
+        "required": ["reason", "answers"],
+        "additionalProperties": False,
+    }
 
 
 def append_summary_row(path, header, row, lock_timeout=300.0):
@@ -388,6 +433,13 @@ class Agent:
             belief_ttl=HYBRID_BELIEF_TTL,
             memory_ttl=HYBRID_MEMORY_TTL,
             framing=HYBRID_LLM_FRAMING,
+            slot_rule=SLOT_RULE,
+            brief_mode=resolve_type_prior(),
+            node_max_probes=NODE_MAX_PROBES,
+            probe_budget_s=NODE_PROBE_BUDGET_S,
+            hold_timeout=HOLD_TIMEOUT_ROUNDS,
+            hold_cooldown=HOLD_COOLDOWN_ROUNDS,
+            brief_worksheet=BRIEF_WORKSHEET,
             stale_fallback=HYBRID_STALE_FALLBACK,
             show_target_coords=SHOW_TARGET_COORDS,
             show_own_location=SHOW_OWN_LOCATION,
@@ -395,6 +447,7 @@ class Agent:
         ), planner=self.htn)
         self.last_raw = {}      # raw output of the latest query_json call
         self.belief_hits = {}   # belief source -> [correct, total]; scored against ground truth, logging only
+        self.node_hits = {"cover": [0, 0], "type": [0, 0]}   # node answers graded against ground truth
         self.delegated = False
         self.plan_times = []
         self.fallbacks = 0
@@ -618,6 +671,9 @@ class AgentHandler:
             fate = "dropped and never delivered" if MESSAGE_OVERFLOW == "drop" else "cut off"
             self.system_prompt += f"\nNOTE: Messages are limited to {MESSAGE_MAX_CHARS} characters; a longer message is {fate}.\n"
 
+        if scenario == 1 and getattr(self.environment, "brief", ""):
+            self.system_prompt += f"\nMISSION BRIEF:\n{self.environment.brief}\n"
+
         if scenario == 1 and self.environment.vision_obstacles:
             self.system_prompt += ("\nNOTE: Obstacles may block line of sight between drones. If line of sight to a teammate is blocked, you cannot see which target they are heading to. Radio messages are unaffected.\n")
 
@@ -630,6 +686,21 @@ class AgentHandler:
         self.drone_params = drone_params
         for idx in range(num_agents):
             self.agents.append(Agent(system_prompt=self.system_prompt, client=self.client, model=self.model, start_location=[0, 0, 1000], agent_index=idx, params=drone_params[idx]))
+
+        # Type prior for unknown-type targets (rule / oracle); with the LLM prior each drone reads the brief at launch
+        prior = resolve_type_prior() if uses_hybrid_pipeline() else "none"
+        rule = getattr(self.environment, "brief_rule", None)
+        if scenario == 1 and prior in ("rule", "oracle") and TARGET_TYPE_VISIBILITY != "all":
+            if prior == "rule" and rule is None:
+                print("WARNING: TYPE_PRIOR 'rule' needs a mission brief (--brief zones); no prior used.")
+            else:
+                needs = {i: (brief_mod.predicted_need(rule, t) if prior == "rule" else t.required_drones)
+                         for i, t in enumerate(self.environment.target_locations)}
+                for a in self.agents:
+                    a.hybrid.set_type_prior(needs, prior)
+        self.first_round_distinct = None   # distinct targets chosen in round 0 (1 = the whole team flew as one pack)
+        self.redundant_excess = 0          # drone-rounds on a target beyond the drones it still needs
+        self.assigned_drone_rounds = 0     # drone-rounds with a target
 
         self.log_path = log_path
         self.summary_log_path = summary_log_path
@@ -700,12 +771,17 @@ class AgentHandler:
           "avg_answer_s", "std_answer_s", "avg_completion_tokens", "std_completion_tokens", "optimal_distance",
           "optimal_rounds", "rule_success_rate", "rule_avg_distance", "rule_avg_rounds", "rule_invalid_actions",
           "prompt_style", "planning_style", "num_agents",
-          "num_exclusive", "num_joint", "num_sequential", "num_targets", "num_vision_obstacles", "area_size", "agent_speed",
-          "num_llm_calls", "timeout_rate", "invalid_json_rate", "failed_inference_chance", "type_visibility",
+          "num_exclusive", "num_joint", "num_sequential", "num_targets", "area_size", "agent_speed",
+          "num_llm_calls", "timeout_rate", "invalid_json_rate", "num_vision_obstacles", "failed_inference_chance", "type_visibility",
           "rule_ns_per_drone_round", "htn_avg_plan_s", "htn_fallback_rate", "comms_distance", "schedule",
           "hybrid_config", "belief_queries", "belief_acc_msg", "belief_acc_obs", "belief_acc_llm", "belief_acc_memory", "htn_backend", "seed",
           "message_limit", "messages_attempted", "messages_over_limit",
-          "message_chars_attempted", "avg_message_chars_attempted", "message_chars_sent", "avg_message_chars_sent"]
+          "message_chars_attempted", "avg_message_chars_attempted", "message_chars_sent", "avg_message_chars_sent",
+          "llm_sees_own_location", "llm_sees_target_coords", "slot_rule", "first_round_distinct_targets",
+          "redundant_assignment_rate", "llm_influenced_decisions", "llm_changed_decisions", "llm_change_rate",
+          "node_questions", "node_unknown_rate", "node_failed_queries", "node_probes", "node_cover_acc", "node_type_acc",
+          "brief", "type_prior", "type_prior_acc", "type_prior_coverage", "hold_timeouts",
+          "brief_questions", "brief_unknown_rate", "brief_failed_queries"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -765,6 +841,18 @@ class AgentHandler:
             self._avg_message_chars("attempted"),
             sum(a.message_chars_sent for a in self.agents),
             self._avg_message_chars("sent"),
+            SHOW_OWN_LOCATION,
+            SHOW_TARGET_COORDS,
+            SLOT_RULE if uses_hybrid_pipeline() else "",
+            "" if self.first_round_distinct is None else self.first_round_distinct,
+            f"{self.redundant_excess / self.assigned_drone_rounds:.4f}" if self.assigned_drone_rounds else "",
+            *self._llm_influence(),
+            *self._node_stats(),
+            self.environment.brief_rule.label() if getattr(self.environment, "brief_rule", None) else "",
+            resolve_type_prior() if uses_hybrid_pipeline() else "",
+            *self._type_prior_stats(),
+            self._hybrid_stat("hold_timeouts") if uses_hybrid_pipeline() else "",
+            *self._brief_read_stats(),
         ]
 
         append_summary_row(self.summary_log_path, header, row)
@@ -827,6 +915,7 @@ class AgentHandler:
         for idx in range(self.num_agents):
             if not self.agents[idx].inaction:
                 self.agents[idx].last_target = self.agents[idx].target_index
+        self._record_assignment_stats()
 
         for agent in self.agents:
             self.update_velocity(agent)
@@ -887,7 +976,7 @@ class AgentHandler:
         scene = self._planner_scene(agent_index)
 
         def ask(system_prompt, user_prompt, key, ids):
-            schema = build_coverage_schema(ids) if key == "covered" else build_belief_schema(ids)
+            schema = {"covered": build_coverage_schema, "answers": build_node_schema}.get(key, build_belief_schema)(ids)
             reply = agent.query_json(system_prompt, user_prompt, key=key, schema=schema)
             if HYBRID_PRINT_BELIEFS:
                 raw = agent.last_raw
@@ -913,12 +1002,15 @@ class AgentHandler:
         if getattr(agent.htn, "last_tree", ""):
             print(agent.htn.last_tree)
         self._score_beliefs(agent_index)
+        self._score_nodes(agent_index)
         self.parse_response(json.dumps({"thought": note, "message": message, "action": action}), agent_index)
 
     # Render a belief query's parsed reply with each belief checked against what the teammate is actually
     # doing (printing only; ground truth never reaches a planner). Green = correct, red = wrong (with the
     # actual target), yellow = not a legal belief (unknown or inactive teammate, bad value).
     def _format_beliefs(self, agent_index: int, reply):
+        if isinstance(reply, dict) and isinstance(reply.get("answers"), dict):
+            return self._format_nodes(agent_index, reply)
         if isinstance(reply, dict) and isinstance(reply.get("covered"), dict):
             return self._format_coverage(agent_index, reply)
         beliefs = reply.get("beliefs") if isinstance(reply, dict) else None
@@ -986,6 +1078,93 @@ class AgentHandler:
             else:
                 parts.append(paint("31", f"{entry} (actual: {'covered' if actual else 'not covered'})"))
         return "{" + f'"reason": {json.dumps(reply.get("reason", ""))}, "covered": {{' + ", ".join(parts) + "}}"
+
+    # Grade this decision's node answers against ground truth (logging only; never reaches a planner)
+    def _score_nodes(self, agent_index: int):
+        agent = self.agents[agent_index]
+        targets = self.environment.target_locations
+        for kind, t, value in agent.hybrid.last_node_answers:
+            if value is None or not 0 <= t < len(targets):
+                continue
+            truth = self._actually_covered(agent_index, t) if kind == "cover" else targets[t].required_drones
+            agent.node_hits[kind][0] += int(value == truth)
+            agent.node_hits[kind][1] += 1
+
+    # Render node answers, each checked against reality: green = correct, red = wrong (with the actual answer),
+    # dim = unknown, yellow = not a legal answer
+    def _format_nodes(self, agent_index: int, reply):
+        targets = self.environment.target_locations
+        paint = (lambda code, text: f"\033[{code}m{text}\033[0m") if HYBRID_COLOR_BELIEFS else (lambda code, text: text)
+        parts = []
+        for key, val in reply["answers"].items():
+            entry = f"{json.dumps(str(key))}: {json.dumps(val)}"
+            kind, _, num = str(key).partition("_")
+            t = int(num) if num.isdigit() else -1
+            said = str(val).strip().lower()
+            if kind not in ("cover", "type") or not 0 <= t < len(targets):
+                parts.append(paint("33", entry + " (invalid)"))
+            elif said == "unknown":
+                parts.append(paint("2", entry))
+            elif kind == "cover" and said in ("yes", "no"):
+                truth = "yes" if self._actually_covered(agent_index, t) else "no"
+                parts.append(paint("32", entry) if said == truth else paint("31", f"{entry} (actual: {truth})"))
+            elif kind == "type" and said in ("1", "2", "3"):
+                truth = str(targets[t].required_drones)
+                parts.append(paint("32", entry) if said == truth else paint("31", f"{entry} (actual: {truth})"))
+            else:
+                parts.append(paint("33", entry + " (invalid)"))
+        return "{" + f'"reason": {json.dumps(reply.get("reason", ""))}, "answers": {{' + ", ".join(parts) + "}}"
+
+    # Pack and duplication diagnostics, every round, for every planning style
+    def _record_assignment_stats(self):
+        counts = Counter(a.target_index for a in self.agents
+                         if not a.inaction and isinstance(a.target_index, int) and a.target_index >= 0)
+        if self.num_rounds == 0:
+            self.first_round_distinct = len(counts)
+        for t, c in counts.items():
+            self.redundant_excess += max(0, c - self.environment.target_locations[t].slots_remaining())
+            self.assigned_drone_rounds += c
+
+    def _hybrid_stat(self, key):
+        return sum(a.hybrid.stats[key] for a in self.agents)
+
+    # How often LLM-supplied information was in the planner's inputs, and how often it changed the move
+    def _llm_influence(self):
+        if not uses_hybrid_pipeline():
+            return ["", "", ""]
+        influenced, changed = self._hybrid_stat("llm_influenced"), self._hybrid_stat("llm_changed")
+        return [influenced, changed, f"{changed / influenced:.4f}" if influenced else ""]
+
+    def _node_stats(self):
+        if not uses_hybrid_pipeline():
+            return [""] * 6
+        asked = self._hybrid_stat("node_questions")
+
+        def acc(kind):
+            hits = sum(a.node_hits[kind][0] for a in self.agents)
+            total = sum(a.node_hits[kind][1] for a in self.agents)
+            return f"{hits / total:.4f}" if total else ""
+        return [asked, f"{self._hybrid_stat('node_unknown') / asked:.4f}" if asked else "",
+                self._hybrid_stat("node_failed"), self._hybrid_stat("probes"), acc("cover"), acc("type")]
+
+    # Accuracy and coverage of the type estimates each drone started with (rule, oracle or the LLM's reading)
+    # The launch brief read: questions asked, share answered "unknown" (or unparseable), failed calls
+    def _brief_read_stats(self):
+        if not uses_hybrid_pipeline():
+            return ["", "", ""]
+        asked = self._hybrid_stat("brief_questions")
+        return [asked, f"{self._hybrid_stat('brief_unknown') / asked:.4f}" if asked else "",
+                self._hybrid_stat("brief_failed")]
+
+    def _type_prior_stats(self):
+        targets = self.environment.target_locations
+        snaps = [a.hybrid.prior_snapshot for a in self.agents
+                 if uses_hybrid_pipeline() and a.hybrid.prior_snapshot is not None]
+        if not snaps or not targets:
+            return ["", ""]
+        total = sum(len(s) for s in snaps)
+        hits = sum(1 for s in snaps for t, n in s.items() if 0 <= t < len(targets) and n == targets[t].required_drones)
+        return [f"{hits / total:.4f}" if total else "", f"{total / (len(snaps) * len(targets)):.4f}"]
 
     # Compare the beliefs a drone just planned with against what its teammates are actually doing.
     # Ground truth is read here for logging only and never reaches a planner.
@@ -1228,8 +1407,11 @@ class AgentHandler:
 
         # Slots come from the type only if the drone knows it; otherwise use the guess
         hybrid = uses_hybrid_pipeline()
-        known = type_is_known(target, me) or (hybrid and agent.hybrid.type_learned(agent.target_index))
-        slots = target.required_drones if known else UNKNOWN_SLOT_GUESS
+        if hybrid:     # the true type when known, else what this drone learned from teammates or estimated
+            slots = agent.hybrid.need_for(agent.target_index, self.environment.target_locations,
+                                          lambda t: type_is_known(t, me))
+        else:
+            slots = target.required_drones if type_is_known(target, me) else UNKNOWN_SLOT_GUESS
 
         # Rivals are teammates this drone believes are heading to the same target
         # (hybrid: beliefs built from messages, observation and LLM estimates)
@@ -1303,6 +1485,7 @@ class AgentHandler:
             "messages": self._received_messages(agent_index),
             "round": self.num_rounds,
             "my_target": agent.last_target,
+            "brief": getattr(self.environment, "brief", ""),
         }
 
 

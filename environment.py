@@ -186,6 +186,8 @@ class Environment:
     
     DEFAULT_WIND = (0.0, 0.0) # (North, East)
 
+    BRIEF = "off"  # "zones": target types follow a zone rule that only a text brief describes (brief.py)
+
     def __init__(self, scenario: int, center_lat: float, center_lon: float, area_size_m: float = 1000):
         self.center_lat = center_lat
         self.center_lon = center_lon
@@ -197,17 +199,21 @@ class Environment:
 
         self.target_locations = []
         self.vision_obstacles = []
+        self.brief = ""          # mission brief text ("" = none)
+        self.brief_rule = None   # the rule it describes (logging and the 'rule' prior only)
 
         match scenario:
             case 0: # Scenario 0: One target, random location
                 self.target_locations.append(TargetLocation(random.uniform(-area_size_m, area_size_m), random.uniform(-area_size_m, area_size_m)))
             case 1:
                 self._spawn_targets({
-                    TargetType.EXCLUSIVE: random.randint(8, 16),
+                    TargetType.EXCLUSIVE: random.randint(6, 12),
                     TargetType.JOINT: random.randint(1, 4),
                     TargetType.SEQUENTIAL: random.randint(2, 4),
                 })
                 self._spawn_vision_obstacles(1)
+                if self.BRIEF == "zones":
+                    self._apply_type_rule()
 
         self.schedule = (Schedule.load(self.SCHEDULE, self.DEFAULT_WIND) if self.SCHEDULE else Schedule(default_wind=self.DEFAULT_WIND))
         self.comms_down = False
@@ -249,6 +255,12 @@ class Environment:
             if any(obs.contains_xy(n_, e_) for n_, e_ in keep_clear):
                 continue
             self.vision_obstacles.append(obs)
+
+    def _apply_type_rule(self):
+        """Mission-brief scenario: keep the scenario-1 type counts, re-place the types by a rule the brief describes
+        (with a few exceptions), and write the brief."""
+        import brief as brief_mod
+        self.brief_rule, self.brief = brief_mod.apply_rule(self.target_locations, random)
 
     def has_line_of_sight(self, p1, p2) -> bool:
         return not any(o.blocks(p1, p2) for o in self.vision_obstacles)

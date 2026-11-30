@@ -163,7 +163,8 @@ class AStarHTNPlanner(_BudgetedPlanner):
 
         me = agent_index
         known = scene["type_known"]
-        target_type = {i: (REQUIRED_DRONES[t.target_type] if known(t) else None)
+        override = scene.get("need_override") or {}   # estimated needs for unknown types (hybrid planner)
+        target_type = {i: (REQUIRED_DRONES[t.target_type] if known(t) else override.get(i))
                        for i, t in enumerate(targets)}
         visited_by_me = {i for i, t in enumerate(targets) if me in t.visitors}
 

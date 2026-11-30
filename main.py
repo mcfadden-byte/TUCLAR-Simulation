@@ -417,7 +417,7 @@ def _run_worker(task):
             optimal, rule = _SHARED["optimal"], _SHARED["rule"]
         else:
             optimal = sim.find_optimal()
-            rule = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50)
+            rule = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50, type_visibility=agent_mod.TARGET_TYPE_VISIBILITY)
 
         # From here on the randomness (message loss, sensing noise) is separate from the scenario:
         # reproducible per (seed, run) when seeded, fresh otherwise
@@ -454,7 +454,7 @@ def run_batch(run_seeds, parallel, session):
     if same_scenario:
         sim.init_handler()
         _SHARED["optimal"] = sim.find_optimal()
-        _SHARED["rule"] = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50)
+        _SHARED["rule"] = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50, type_visibility=agent_mod.TARGET_TYPE_VISIBILITY)
 
     print(f"Batch: {num_runs} runs, {parallel} at a time, seeds: {describe_seeds(run_seeds)}. Output in {session_dir}")
     tasks = [(i, run_seeds[i], session_dir) for i in range(num_runs)]
@@ -517,7 +517,7 @@ def parse_args():
                         help="HTN planner used by htn_llm and hybrid (HTN_BACKEND in agent.py)")
     parser.add_argument("--comms-quality", type=_unit_interval, default=None,
                         help="chance (0-1) that a message a drone sends gets through, for every drone")
-    parser.add_argument("--llm-framing", choices=["coverage", "teammate"], default=None,
+    parser.add_argument("--llm-framing", choices=["node", "coverage", "teammate"], default=None,
                         help="hybrid mode: what the LLM is asked. coverage = does each target already have enough "
                              "drones heading to it; teammate = what is each silent teammate doing (HYBRID_LLM_FRAMING)")
     parser.add_argument("--message-limit", type=_positive_int, default=None,
@@ -525,6 +525,18 @@ def parse_args():
                              "the limit are counted in the summary log")
     parser.add_argument("--message-overflow", choices=["truncate", "drop"], default=None,
                         help="what happens to an over-limit message: cut to the limit, or never delivered")
+    parser.add_argument("--slot-rule", choices=["sector", "none"], default=None,
+                        help="hybrid/htn: split open slots among teammates nobody has news of (sector) or not (none)")
+    parser.add_argument("--brief", choices=["off", "zones"], default=None,
+                        help="mission-brief scenario: target types follow a zone rule described only in text")
+    parser.add_argument("--type-prior", choices=["auto", "none", "llm", "rule", "oracle"], default=None,
+                        help="where unknown target types are estimated from (auto: the LLM reads the brief when on)")
+    parser.add_argument("--type-visibility", choices=["all", "any_visit", "own_visit"], default=None,
+                        help="when a drone learns a target's type (TARGET_TYPE_VISIBILITY)")
+    parser.add_argument("--llm-sees-coords", choices=["on", "off"], default=None,
+                        help="show LLM prompts the drone's own location and the targets' coordinates")
+    parser.add_argument("--brief-worksheet", choices=["on", "off"], default=None,
+                        help="launch brief read: list the sites each group of the brief picks out before answering")
     return parser.parse_args()
 
 
@@ -601,6 +613,18 @@ def apply_agent_settings(args):
         agent_mod.MESSAGE_OVERFLOW = args.message_overflow
     if args.llm_framing is not None:
         agent_mod.HYBRID_LLM_FRAMING = args.llm_framing
+    if args.brief_worksheet is not None:
+        agent_mod.BRIEF_WORKSHEET = args.brief_worksheet == "on"
+    if args.slot_rule is not None:
+        agent_mod.SLOT_RULE = args.slot_rule
+    if args.brief is not None:
+        Environment.BRIEF = args.brief
+    if args.type_prior is not None:
+        agent_mod.TYPE_PRIOR = args.type_prior
+    if args.type_visibility is not None:
+        agent_mod.TARGET_TYPE_VISIBILITY = args.type_visibility
+    if args.llm_sees_coords is not None:
+        agent_mod.SHOW_OWN_LOCATION = agent_mod.SHOW_TARGET_COORDS = args.llm_sees_coords == "on"
     if args.comms_quality is not None:
         DRONE_OVERRIDES["comms_quality"] = args.comms_quality
     print(f"Messages: limit={agent_mod.MESSAGE_MAX_CHARS}, overflow={agent_mod.MESSAGE_OVERFLOW}")
@@ -608,6 +632,11 @@ def apply_agent_settings(args):
         llm_on = agent_mod.HYBRID_USE_LLM and agent_mod.PLANNER_MODE != "htn"
         print(f"Hybrid pipeline: llm={'on' if llm_on else 'OFF'}, "
               f"messages={'on' if agent_mod.HYBRID_USE_MESSAGES else 'OFF'}")
+    print(f"Fairness: slot_rule={agent_mod.SLOT_RULE}, brief={Environment.BRIEF}, "
+          f"type_prior={agent_mod.resolve_type_prior()}, type_visibility={agent_mod.TARGET_TYPE_VISIBILITY}, "
+          f"llm_sees_coords={agent_mod.SHOW_TARGET_COORDS}")
+    if Environment.BRIEF != "off" and agent_mod.TARGET_TYPE_VISIBILITY == "all":
+        print("NOTE: with type visibility 'all' every type is already known, so the mission brief changes nothing.")
     print(f"Settings: planner={agent_mod.PLANNER_MODE}, htn_backend={agent_mod.HTN_BACKEND}, "
           f"llm_framing={agent_mod.HYBRID_LLM_FRAMING}, "
           f"comms_quality={DRONE_OVERRIDES.get('comms_quality', DroneParams().comms_quality)}")
@@ -651,7 +680,7 @@ if __name__ == "__main__":
             sim.handler.seed = run_seed
             sim.show_map()
             optimal = sim.find_optimal()
-            rule = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50)
+            rule = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50, type_visibility=agent_mod.TARGET_TYPE_VISIBILITY)
             if run_seed is not None:
                 random.seed(f"{run_seed}:{i}")    # message loss and sensing noise: reproducible per (seed, run)
 

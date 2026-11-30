@@ -262,7 +262,7 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
         self.expanded = 0                         # search nodes expanded by the most recent plan
 
     def plan(self, agent_index, num_agents, targets, scene):
-        # scene: location, velocity, teammate_targets, type_known (and optionally round)
+        # scene: location, velocity, teammate_targets, type_known (optionally round, need_override)
         # Returns ("RECALL", None) | ("IDLE", None) | ("FLY", target_index)
         self._start_round()
         self.last_tree, self.last_plan = "", []
@@ -272,7 +272,9 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
 
         me = agent_index
         known = scene["type_known"]
-        kind = {i: (REQUIRED_DRONES[t.target_type] if known(t) else None) for i, t in enumerate(targets)}
+        # Unknown types: an estimated need from the hybrid planner (type prior / LLM), else None (one drone, scouted)
+        override = scene.get("need_override") or {}
+        kind = {i: (REQUIRED_DRONES[t.target_type] if known(t) else override.get(i)) for i, t in enumerate(targets)}
         visited_by_me = {i for i, t in enumerate(targets) if me in t.visitors}
 
         # Teammate beliefs: an int is a believed target; None, -1 and "blocked" carry no claim
