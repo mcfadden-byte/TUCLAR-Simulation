@@ -7,7 +7,7 @@ Implements the architecture proposed in "Collaborative Autonomy under Limited Co
   Planner decides every action           AStarHTNPlanner (htn_planner.py) picks every FLY/IDLE/RECALL
   Constraints checked before acting      Planner preconditions; LLM output is validated, never executed
   Blanks in the task tree                Which targets teammates are covering; types of unvisited targets
-  Task-level messages, shared codebook   Codebook: "claim(3);type(1,Joint)"
+  Task-level messages, shared codebook   Codebook: claim + known types as a bit string (HybridConfig.encoding)
   Event-triggered claims and findings    message_for(): current claim plus every known type, sent on each
                                          decision (the sim shows the latest message to anyone in range,
                                          so a drone that comes back into range receives the repeat)
@@ -48,6 +48,7 @@ COMMS_FAILURE_TEXT = "Communication Failure."
 FRAMINGS = ("node", "coverage", "teammate")
 SLOT_RULES = ("sector", "none")
 BRIEF_MODES = ("none", "llm", "rule", "oracle")
+ENCODINGS = ("binary", "text")
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +69,7 @@ class HybridConfig:
                                       # or "teammate" (what is each silent teammate doing?)
     message_max_chars: int | None = None  # fit outgoing messages to this many characters (None = no limit);
                                           # the claim is always sent, findings are dropped to make room
+    encoding: str = "binary"          # message format (Codebook): "binary" bit string or the earlier "text" form
     slot_rule: str = "sector"         # teammates nobody has news of: "sector" (split open slots by bearing) or "none"
     brief_mode: str = "none"          # where a type prior comes from: "none", "llm" (reads the brief at launch),
                                       # "rule" (the brief's rule applied exactly) or "oracle" (true types)
@@ -81,14 +83,15 @@ class HybridConfig:
 
     def __post_init__(self):
         for name, value, allowed in (("framing", self.framing, FRAMINGS), ("slot_rule", self.slot_rule, SLOT_RULES),
-                                     ("brief_mode", self.brief_mode, BRIEF_MODES)):
+                                     ("brief_mode", self.brief_mode, BRIEF_MODES),
+                                     ("encoding", self.encoding, ENCODINGS)):
             if value not in allowed:
                 raise ValueError(f"unknown {name} {value!r}; use one of {', '.join(allowed)}")
 
     def label(self):
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
-                f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)}"
+                f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -103,13 +106,129 @@ class Decoded:
 
 
 class Codebook:
+    """The team's message format. Two encodings carry exactly the same content (the sender's claim and the target
+    types it knows); only the size on the channel differs.
+
+    "binary" (default): a bit string, sent as text of '0'/'1' characters, one character per bit on the channel.
+        2 bits   kind: 00 nothing, 01 claim, 10 idle, 11 recall
+        w bits   claimed target index (claim only); w = bits needed for the largest index, ceil(log2(n_targets))
+        1 bit    findings layout: 0 = list, 1 = map (whichever is shorter is used)
+          list:  c bits count (c = ceil(log2(n_targets + 1))), then per finding w bits index + 2 bits type
+          map:   2 bits per target, in index order
+        type codes: 00 not reported, 01 Exclusive, 10 Joint, 11 Sequential
+      Both ends know n_targets from the shared target list, so no lengths or separators are sent.
+      Example with 15 targets: claim(3) + Joint at 1 = 2+4+1+4+(4+2) = 17 bits.
+    "text": the earlier plain-text form "claim(3);type(1,Joint)", 8 bits per character.
+    """
     _CLAIM = re.compile(r"claim\((\d+)\)")
     _TYPE = re.compile(r"type\((\d+),\s*(Exclusive|Joint|Sequential)\)")
+    _KIND_BITS = {None: "00", "FLY": "01", "IDLE": "10", "RECALL": "11"}
+    _TYPE_BITS = {TargetType.EXCLUSIVE: "01", TargetType.JOINT: "10", TargetType.SEQUENTIAL: "11"}
+    _BITS_TYPE = {v: k for k, v in _TYPE_BITS.items()}
 
     @staticmethod
-    def encode(kind, target, findings, max_chars=None):
-        """The claim always goes first. Findings follow, most informative first (types that need more drones,
-        since an unknown type is assumed to need one); with max_chars, only the findings that still fit are sent."""
+    def _width(n):
+        """Bits needed to write any integer in 0..n-1 (at least 1)."""
+        return max(1, (max(n, 1) - 1).bit_length())
+
+    @staticmethod
+    def is_binary(text):
+        return isinstance(text, str) and text != "" and set(text) <= {"0", "1"}
+
+    @staticmethod
+    def size_bits(text):
+        """Size on the channel: one bit per character of a binary message, else 8 bits per UTF-8 byte."""
+        text = "" if text is None else str(text)
+        return len(text) if Codebook.is_binary(text) else 8 * len(text.encode("utf-8"))
+
+    @classmethod
+    def _order(cls, findings):
+        # most informative first: types that need more drones (an unknown type is assumed to need one)
+        return sorted(findings.items(), key=lambda item: (-REQUIRED_DRONES[item[1]], item[0]))
+
+    @classmethod
+    def encode(cls, kind, target, findings, n_targets=None, max_bits=None, encoding="binary"):
+        """The claim always goes in. Findings follow, most informative first; with max_bits only the findings that
+        still fit are sent."""
+        if encoding == "text":
+            return cls._encode_text(kind, target, findings, None if max_bits is None else max_bits // 8)
+        n = n_targets if n_targets else max([target if kind == "FLY" else 0, *findings]) + 1
+        w = cls._width(n)
+        head = cls._KIND_BITS.get(kind, "00") + (format(target, f"0{w}b") if kind == "FLY" else "")
+        chosen = []
+        for item in cls._order(findings):
+            trial = chosen + [item]
+            if max_bits is not None and len(head) + cls._findings_len(len(trial), n) > max_bits:
+                continue
+            chosen = trial
+        return head + cls._findings(dict(chosen), n)
+
+    @classmethod
+    def _findings_len(cls, k, n):
+        return 1 + min(max(1, n.bit_length()) + k * (cls._width(n) + 2), 2 * n)
+
+    @classmethod
+    def _findings(cls, findings, n):
+        w, c = cls._width(n), max(1, n.bit_length())
+        listed = "0" + format(len(findings), f"0{c}b") + "".join(
+            format(i, f"0{w}b") + cls._TYPE_BITS[k] for i, k in sorted(findings.items()))
+        mapped = "1" + "".join(cls._TYPE_BITS.get(findings.get(i), "00") for i in range(n))
+        return listed if len(listed) <= len(mapped) else mapped
+
+    @classmethod
+    def decode(cls, text, n_targets=None):
+        """Either encoding. Anything else (a lost-message notice, free text) decodes to nothing. A cut-off binary
+        message keeps whatever was complete before the cut."""
+        if not cls.is_binary(text):
+            return cls._decode_text(text)
+        n = n_targets or 0
+        w, c = cls._width(n), max(1, n.bit_length())
+        bits, pos = text, 0
+
+        def take(k):
+            nonlocal pos
+            if pos + k > len(bits):
+                raise ValueError
+            pos += k
+            return bits[pos - k:pos]
+
+        has_claim, claim, types = False, None, {}
+        try:
+            kind = take(2)
+            if kind == "01":
+                i = int(take(w), 2)
+                if i < n:
+                    has_claim, claim = True, i
+            elif kind == "10":
+                has_claim, claim = True, None
+            if take(1) == "0":
+                for _ in range(int(take(c), 2)):
+                    i, k = int(take(w), 2), cls._BITS_TYPE.get(take(2))
+                    if k is not None and i < n:
+                        types[i] = k
+            else:
+                for i in range(n):
+                    k = cls._BITS_TYPE.get(take(2))
+                    if k is not None:
+                        types[i] = k
+        except ValueError:
+            pass
+        return Decoded(has_claim, claim, types)
+
+    @classmethod
+    def describe(cls, text, n_targets=None):
+        """Readable form of a message for printing, e.g. "claim(3);type(1,Joint)"."""
+        if not cls.is_binary(text):
+            return str(text)
+        d = cls.decode(text, n_targets)
+        kind = text[:2]
+        tokens = [f"claim({d.claim})" if kind == "01" else {"10": "idle", "11": "recall"}.get(kind, "")]
+        tokens += [f"type({i},{k.value})" for i, k in cls._order(d.types)]
+        return ";".join(t for t in tokens if t)
+
+    # -- the earlier plain-text encoding ---------------------------------------
+    @staticmethod
+    def _encode_text(kind, target, findings, max_chars=None):
         tokens = []
         if kind == "FLY":
             tokens.append(f"claim({target})")
@@ -117,7 +236,7 @@ class Codebook:
             tokens.append("idle")
         elif kind == "RECALL":
             tokens.append("recall")
-        for i, k in sorted(findings.items(), key=lambda item: (-REQUIRED_DRONES[item[1]], item[0])):
+        for i, k in Codebook._order(findings):
             token = f"type({i},{k.value})"
             if max_chars is not None and len(";".join(tokens + [token])) > max_chars:
                 continue
@@ -125,7 +244,7 @@ class Codebook:
         return ";".join(tokens)
 
     @classmethod
-    def decode(cls, text):
+    def _decode_text(cls, text):
         has_claim, claim, types = False, None, {}
         for token in str(text).split(";"):
             token = token.strip()
@@ -284,7 +403,7 @@ class HybridPlanner:
 
             text = messages.get(j)
             if text is not None:
-                decoded = Codebook.decode(text)
+                decoded = Codebook.decode(text, len(targets))
                 if self.cfg.share_types:
                     for t, kind in decoded.types.items():
                         if 0 <= t < len(targets):
@@ -811,6 +930,7 @@ class HybridPlanner:
         self.stats["brief_questions" if launch else "node_questions"] += len(questions)
         if launch:
             system, user = self._brief_prompts(targets, scene, questions)
+            self.launch_prompt = (system, user)     # kept so the caller can print the launch read once
         else:
             system, user = NODE_SYSTEM_PROMPT, self._node_prompt(targets, scene, questions, rnd)
         reply = ask_llm(system, user, "answers", [f"{kind}_{i}" for kind, i in questions])
@@ -948,4 +1068,5 @@ class HybridPlanner:
         if self.cfg.share_types:
             known = self._known_with_findings(scene, targets)
             findings = {i: t.target_type for i, t in enumerate(targets) if not t.cleared and known(t)}
-        return Codebook.encode(kind, target, findings, self.cfg.message_max_chars)
+        max_bits = None if self.cfg.message_max_chars is None else 8 * self.cfg.message_max_chars
+        return Codebook.encode(kind, target, findings, len(targets), max_bits, self.cfg.encoding)

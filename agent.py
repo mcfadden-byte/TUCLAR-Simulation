@@ -3,6 +3,7 @@ import io
 import json
 import os
 import random
+import re
 import statistics
 import time
 from collections import Counter
@@ -20,7 +21,7 @@ from htn_planner import (
     PlanningFailed,
 )
 import brief as brief_mod
-from hybrid_planner import HybridConfig, HybridPlanner
+from hybrid_planner import Codebook, HybridConfig, HybridPlanner
 
 """
 Agent:  Represents an AI agent-controlled drone, and contains relevant information such as location
@@ -83,6 +84,11 @@ HTN_HOLD_COST = 1.0           # hierarchical only: cost (rounds) of holding at a
 MESSAGE_MAX_CHARS = 100       # longest message in characters; None = no limit
 MESSAGE_OVERFLOW = "truncate"  # an over-limit message is cut to the limit ("truncate") or never delivered ("drop")
 HYBRID_FIT_MESSAGES = True     # hybrid/htn: leave type(T,K) findings out so the message fits the limit, instead of overflowing
+MESSAGE_ENCODING = "binary"    # hybrid/htn codebook messages: "binary" (claim + types as a bit string, one bit per
+                               # character on the channel) or "text" (the earlier "claim(3);type(1,Joint)" form, 8 bits
+                               # per character). Same content either way. Sizes are logged in bits (message_bits_*);
+                               # the message_chars_* columns count bytes on the channel (a binary message is rounded up
+                               # to whole bytes). The size limit is MESSAGE_MAX_CHARS bytes = 8 x MESSAGE_MAX_CHARS bits.
 
 # Hybrid planner settings (used when PLANNER_MODE == "hybrid"). Switching use_llm / use_messages off
 # separately gives the reasoning-only, communication-only and neither ablations.
@@ -95,6 +101,9 @@ HYBRID_STALE_FALLBACK = "last_known"  # when no fresh info and no LLM belief: "l
 HYBRID_LLM_FRAMING = "node"           # "node": LLM answers specific blanks (cover_T, type_T), only when an answer could change the move
                                       # "coverage": LLM judges if each target already has enough drones heading to it
                                       # "teammate": LLM guesses what each silent teammate is heading to (the old way)
+PRINT_LAUNCH_INFO = True             # print, once at the start of output.txt, everything the drones are given only at
+                                     # launch: the mission brief, the LLM-only system prompt, drone settings, the type
+                                     # prior; and each hybrid drone's launch brief read (prompt once, answers per drone)
 HYBRID_PRINT_BELIEFS = True           # print each belief query's raw LLM output and parsed reply (None = timeout or unparseable)
 HYBRID_COLOR_BELIEFS = True           # color the printed beliefs: green = matches what the teammate is doing, red = wrong, yellow = invalid
 
@@ -113,6 +122,22 @@ HOLD_COOLDOWN_ROUNDS = 30     # ...for this many rounds
 BRIEF_WORKSHEET = True        # launch brief read: the LLM lists which sites each group of the brief picks out (in
                               # its reply's reason field) before answering; written working, not thinking mode
 
+# LLM-only coordination fixes (PLANNER_MODE "llm"). Each can be switched off to get the earlier behavior.
+LLM_RECALL_RULE = "when_done"  # "when_done": RECALL is refused (the drone idles and is told why) while any target is
+                               # incomplete; the planners never recall early, so only the LLM-only drones are affected.
+                               # "any": RECALL is accepted at any time and is final (earlier behavior)
+LLM_SHOW_VISITED_OPEN = True   # list Sequential targets this drone already visited (marked as needing other drones)
+                               # instead of hiding them, and say so when nothing is left that this drone can do
+LLM_MESSAGE_AGE = True         # show how many rounds ago each teammate's message was sent
+LLM_COORDINATION_GUIDE = True  # system-prompt guidance on what to put in messages and when (not) to wait
+LLM_CLAIM_TAGS = True          # each LLM-only message goes out with the drone's action in front ("[FLY 14] ..."),
+                               # counted in its size and lost with it; the prompt marks targets a teammate's received
+                               # message says it is flying to. This is the claim(T) the planners' codebook carries.
+LLM_TAG_REPORTS = 3            # ...and lists up to this many other incomplete Joint/Sequential targets the drone has
+                               # seen, with how many drones each still needs (the codebook's type(T,K) findings)
+LLM_SHOW_COMPLETED = True      # list completed targets, and tell a drone when the target it is at is already complete
+                               # (otherwise a completed target just disappears from the list, and drones that arrive
+                               # after it was cleared wait there for a "type reveal" that never comes)
 
 ## Obstacles and other complications
 
@@ -143,6 +168,26 @@ Reply with a single JSON object and nothing else:
     "action": "Your choice of action."
 }
 
+"""
+
+LLM_COORDINATION_TEXT = """
+COORDINATION:
+- Use your message to say what you are doing and what you have learned, e.g. "heading to 7", "at 4, Joint, need 1 more",
+  "3 is Sequential". Keep it short; teammates only see your latest message.
+- A teammate's message describes its own plan. It is not a request for you to wait, and a message from many rounds ago
+  may no longer be true.
+- A target's type is shown as soon as you reach it; there is no separate step to determine or classify a type.
+- Only wait at a target when you are at a Joint target and a teammate has said it is heading there. If no teammate has
+  said so after a few rounds, ask for a partner in your message or go to another target and come back later.
+- Never wait for a target list or for teammates to finish planning: if any target you can still help with is listed,
+  fly to one.
+- Most targets need only one drone. If a teammate says it is heading to a target whose type is unknown or Exclusive,
+  choose a different target; only join a teammate where more than one drone is needed (Joint or Sequential).
+- Targets marked "teammate N is flying here" (with no further need) are taken: pick an unmarked target, even if a
+  marked one is closer. A target marked "needs K more drones", "is waiting here" or "reports it is Joint/Sequential"
+  still needs help: if you are free, joining it is usually better than starting a new target, especially when you are
+  close. Your action and the Joint/Sequential targets you know about are sent with your message automatically.
+- A completed target is finished: never fly to it or wait at it.
 """
 
 SYSTEM_PROMPT_FRAMEWORK = """
@@ -311,6 +356,11 @@ def split_reasoning(reasoning, content):
     return reasoning.strip(), content.strip()
 
 
+def llm_fixes_label():
+    return (f"recall={LLM_RECALL_RULE},visited={int(LLM_SHOW_VISITED_OPEN)},age={int(LLM_MESSAGE_AGE)},"
+            f"guide={int(LLM_COORDINATION_GUIDE)},done={int(LLM_SHOW_COMPLETED)},claims={int(LLM_CLAIM_TAGS)}")
+
+
 def type_is_known(target, agent_index, mode=None):
     mode = mode or TARGET_TYPE_VISIBILITY
     if mode == "all":
@@ -444,6 +494,7 @@ class Agent:
             show_target_coords=SHOW_TARGET_COORDS,
             show_own_location=SHOW_OWN_LOCATION,
             message_max_chars=MESSAGE_MAX_CHARS if HYBRID_FIT_MESSAGES else None,
+            encoding=MESSAGE_ENCODING,
         ), planner=self.htn)
         self.last_raw = {}      # raw output of the latest query_json call
         self.belief_hits = {}   # belief source -> [correct, total]; scored against ground truth, logging only
@@ -456,6 +507,11 @@ class Agent:
         self.message_chars_attempted = 0  # total length of everything it wrote
         self.messages_sent = 0          # messages that went out (not dropped for being over the limit)
         self.message_chars_sent = 0     # total length of what went out, after truncation
+        self.message_bits_attempted = 0  # the same two totals in bits (binary codebook: 1 bit per character;
+        self.message_bits_sent = 0       # text: 8 bits per UTF-8 byte)
+        self.message_round = None        # round the displayed message was sent (LLM_MESSAGE_AGE)
+        self.recalls_refused = 0         # RECALLs refused while targets were incomplete (LLM_RECALL_RULE)
+        self.recall_refused_round = None
 
         p = params or DroneParams()
         self.comms_quality = p.comms_quality
@@ -671,6 +727,13 @@ class AgentHandler:
             fate = "dropped and never delivered" if MESSAGE_OVERFLOW == "drop" else "cut off"
             self.system_prompt += f"\nNOTE: Messages are limited to {MESSAGE_MAX_CHARS} characters; a longer message is {fate}.\n"
 
+        if scenario == 1 and PLANNER_MODE == "llm":
+            if LLM_RECALL_RULE == "when_done":
+                self.system_prompt += ("\nNOTE: RECALL is final: a recalled drone takes no further part. It is only "
+                                       "accepted once every target is complete; before that it is refused and you idle.\n")
+            if LLM_COORDINATION_GUIDE:
+                self.system_prompt += LLM_COORDINATION_TEXT
+
         if scenario == 1 and getattr(self.environment, "brief", ""):
             self.system_prompt += f"\nMISSION BRIEF:\n{self.environment.brief}\n"
 
@@ -706,7 +769,68 @@ class AgentHandler:
         self.summary_log_path = summary_log_path
         self.seed = None   # scenario seed of this run, set by main.py; logged in the summary
         self.init_log()
+        self.launch_read_printed = set()
+        if PRINT_LAUNCH_INFO:
+            self._print_launch_info(scenario)
 
+
+    # PRINT_LAUNCH_INFO -------------------------------------------------------
+    def _print_launch_info(self, scenario):
+        env, bar = self.environment, "=" * 78
+        out = [bar, "LAUNCH INFORMATION (given to the drones once, at the start)", bar,
+               f"Planner: {PLANNER_MODE}" + (f" (HTN backend {HTN_BACKEND})" if uses_hybrid_pipeline() else "")
+               + f" | drones: {self.num_agents} | target type visibility: {TARGET_TYPE_VISIBILITY}",
+               "Drone settings:"]
+        for i, a in enumerate(self.agents):
+            p = self.drone_params[i]
+            out.append(f"  Agent {i}: speed {p.drone_velocity} m/round, comms quality {p.comms_quality}, "
+                       f"comms range {'unlimited' if p.comms_distance == -1 else f'{p.comms_distance} m'}, "
+                       f"start {a.location[0]:.0f}, {a.location[1]:.0f}")
+        brief = getattr(env, "brief", "")
+        out.append("\nMISSION BRIEF:")
+        out.append(brief if brief else "  (none: this run has no mission brief)")
+        rule = getattr(env, "brief_rule", None)
+        if rule is not None:
+            out.append(f"  [not shown to drones] rule {rule.label()}; true types: " + ", ".join(
+                f"{i}={t.target_type.value}" + ("" if rule.predict_at(t.north_m, t.east_m) == t.target_type
+                                                 else " (exception)")
+                for i, t in enumerate(env.target_locations)))
+        if uses_hybrid_pipeline():
+            prior = resolve_type_prior()
+            out.append(f"\nType prior: {prior}")
+            snap = getattr(self.agents[0].hybrid, "prior_snapshot", None) if self.agents else None
+            if prior in ("rule", "oracle") and snap:
+                out.append("  Estimated drones needed (same for every drone): "
+                           + ", ".join(f"{i}={n}" for i, n in sorted(snap.items())))
+            elif prior == "llm":
+                out.append("  Each drone's LLM reads the brief in its first planning step; that read is printed "
+                           "below when it happens.")
+        else:
+            out.append("\nSYSTEM PROMPT (identical for every drone; it stays first in each drone's history):")
+            out.append(self.system_prompt.strip())
+        out.append(bar + "\n")
+        print("\n".join(out))
+
+    def _print_launch_read(self, agent_index):
+        """Once per drone, right after the hybrid launch brief read: the prompt (first drone only) and the answers."""
+        agent = self.agents[agent_index]
+        if (not PRINT_LAUNCH_INFO or agent_index in self.launch_read_printed
+                or not getattr(agent.hybrid, "brief_read", False)):
+            return
+        self.launch_read_printed.add(agent_index)
+        prompt = getattr(agent.hybrid, "launch_prompt", None)
+        if prompt is None:
+            return
+        if len(self.launch_read_printed) == 1:
+            print("=" * 78 + "\nLAUNCH BRIEF READ PROMPT (the same for every drone)\n--- system ---\n"
+                  + prompt[0].strip() + "\n--- user ---\n" + prompt[1].strip() + "\n" + "=" * 78)
+        targets = self.environment.target_locations
+        snap = getattr(agent.hybrid, "prior_snapshot", {}) or {}
+        right = sum(1 for i, n in snap.items() if n == targets[i].required_drones)
+        print(f"[LAUNCH READ] drone {agent_index} estimates (drones needed): "
+              + (", ".join(f"{i}={n}" + ("" if n == targets[i].required_drones else f" (true {targets[i].required_drones})")
+                           for i, n in sorted(snap.items())) or "none")
+              + (f" | {right}/{len(snap)} correct" if snap else ""))
 
     def get_total_distance_traveled(self):
         return sum(agent.distance_traveled for agent in self.agents)
@@ -781,7 +905,9 @@ class AgentHandler:
           "redundant_assignment_rate", "llm_influenced_decisions", "llm_changed_decisions", "llm_change_rate",
           "node_questions", "node_unknown_rate", "node_failed_queries", "node_probes", "node_cover_acc", "node_type_acc",
           "brief", "type_prior", "type_prior_acc", "type_prior_coverage", "hold_timeouts",
-          "brief_questions", "brief_unknown_rate", "brief_failed_queries"]
+          "brief_questions", "brief_unknown_rate", "brief_failed_queries",
+          "message_encoding", "message_bits_attempted", "avg_message_bits_attempted", "message_bits_sent",
+          "avg_message_bits_sent", "llm_fixes", "recalls_refused"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -853,6 +979,13 @@ class AgentHandler:
             *self._type_prior_stats(),
             self._hybrid_stat("hold_timeouts") if uses_hybrid_pipeline() else "",
             *self._brief_read_stats(),
+            MESSAGE_ENCODING if uses_hybrid_pipeline() else "text",
+            sum(a.message_bits_attempted for a in self.agents),
+            self._avg_message_bits("attempted"),
+            sum(a.message_bits_sent for a in self.agents),
+            self._avg_message_bits("sent"),
+            llm_fixes_label() if PLANNER_MODE == "llm" else "",
+            sum(a.recalls_refused for a in self.agents),
         ]
 
         append_summary_row(self.summary_log_path, header, row)
@@ -994,16 +1127,18 @@ class AgentHandler:
             kind, target = agent.hybrid.fallback(agent_index, targets, scene)
             note = f"greedy fallback ({e})"
         agent.plan_times.append(agent.hybrid.last_plan_s)
+        self._print_launch_read(agent_index)
 
         action = f"FLY {target}" if kind == "FLY" else kind
         message = agent.hybrid.message_for(kind, target, targets, scene)
-        print(f"[HYBRID] drone {agent_index}: {action} | message: {message!r} | beliefs: "
+        print(f"[HYBRID] drone {agent_index}: {action} | message: {Codebook.describe(message, len(targets))!r} "
+              f"({Codebook.size_bits(message)} bits) | beliefs: "
               f"{ {j: (b.target, b.source) for j, b in agent.hybrid.last_used.items()} }")
         if getattr(agent.htn, "last_tree", ""):
             print(agent.htn.last_tree)
         self._score_beliefs(agent_index)
         self._score_nodes(agent_index)
-        self.parse_response(json.dumps({"thought": note, "message": message, "action": action}), agent_index)
+        self.parse_response(json.dumps({"thought": note, "message": message, "action": action}), agent_index, codebook=True)
 
     # Render a belief query's parsed reply with each belief checked against what the teammate is actually
     # doing (printing only; ground truth never reaches a planner). Green = correct, red = wrong (with the
@@ -1188,7 +1323,7 @@ class AgentHandler:
             stat[1] += 1
 
     # Interpret the response, search for which target the agent wants to head toward
-    def parse_response(self, response: str, agent_index: int):
+    def parse_response(self, response: str, agent_index: int, codebook: bool = False):
         if response is None:
             print("WARNING: Response is None!")
             return
@@ -1208,8 +1343,15 @@ class AgentHandler:
         if action == "IDLE":
             agent.target_index = None
         elif action == "RECALL":
-            agent.target_index = "Home"
-            agent.inaction = True
+            if (PLANNER_MODE == "llm" and LLM_RECALL_RULE == "when_done"
+                    and not all(t.cleared for t in self.environment.target_locations)):
+                print(f"Agent {agent_index} tried to RECALL with targets incomplete; refused, idling.")
+                agent.recalls_refused += 1
+                agent.recall_refused_round = self.num_rounds
+                agent.target_index = None
+            else:
+                agent.target_index = "Home"
+                agent.inaction = True
         elif action.startswith("FLY "):
             try:
                 index = int(action.removeprefix("FLY "))
@@ -1227,21 +1369,36 @@ class AgentHandler:
         else:
             print(f"Agent {agent_index} gave unrecognized action: {action!r}")
 
-        # Messages: count every attempt, and every attempt over the size limit
+        if PLANNER_MODE == "llm" and LLM_CLAIM_TAGS and not codebook:
+            data["message"] = f"{self._claim_tag(agent_index)} {data.get('message', '')}".rstrip()
+
+        # Messages: count every attempt, and every attempt over the size limit. A binary codebook message is
+        # measured in bits (limit 8 x MESSAGE_MAX_CHARS bits), anything else in characters.
         message = str(data.get("message", ""))
+        binary = codebook and Codebook.is_binary(message)
+        if binary:
+            limit = None if MESSAGE_MAX_CHARS is None else 8 * MESSAGE_MAX_CHARS
+            size = len(message)
+        else:
+            limit = MESSAGE_MAX_CHARS
+            size = len(message)
+        over_limit = limit is not None and size > limit
+        out = message[:limit] if over_limit else message
         agent.messages_attempted += 1
-        over_limit = MESSAGE_MAX_CHARS is not None and len(message) > MESSAGE_MAX_CHARS
-        agent.message_chars_attempted += len(message)
+        agent.message_chars_attempted += -(-size // 8) if binary else size
+        agent.message_bits_attempted += size if binary else Codebook.size_bits(message)
         if over_limit:
             agent.messages_over_limit += 1
         if not (over_limit and MESSAGE_OVERFLOW == "drop"):
             agent.messages_sent += 1
-            agent.message_chars_sent += MESSAGE_MAX_CHARS if over_limit else len(message)
+            agent.message_chars_sent += -(-len(out) // 8) if binary else len(out)
+            agent.message_bits_sent += len(out) if binary else Codebook.size_bits(out)
         if (self.environment.comms_down or random.random() >= agent.comms_quality
                 or (over_limit and MESSAGE_OVERFLOW == "drop")):
             agent.displayed_message = "Communication Failure."
         else:
-            agent.displayed_message = message[:MESSAGE_MAX_CHARS] if over_limit else message
+            agent.displayed_message = out
+        agent.message_round = self.num_rounds
 
     # Set velocity to go towards the target.
     # TODO: change velocity based on how much time the agent spent thinking?
@@ -1296,7 +1453,11 @@ class AgentHandler:
                             update_message += f"TEAMMATE {idx} SAYS: Communication Failure.\n"
                         elif (teammate.comms_distance == -1 or
                             geo.geometric_mean_3d(*teammate_location, *agent.location) <= teammate.comms_distance):
-                            update_message += f"TEAMMATE {idx} SAYS: {teammate.displayed_message}\n"
+                            age = ""
+                            if LLM_MESSAGE_AGE and teammate.message_round is not None:
+                                ago = self.num_rounds - teammate.message_round
+                                age = " (sent this round)" if ago == 0 else f" (sent {ago} round{'s' if ago != 1 else ''} ago)"
+                            update_message += f"TEAMMATE {idx} SAYS{age}: {teammate.displayed_message}\n"
                         else:
                             update_message += f"No message received from TEAMMATE {idx}\n"
 
@@ -1328,17 +1489,37 @@ class AgentHandler:
                     # If Theory of Scene is not being used, use a more generic format
                     else:
                         update_message += "The following targets have yet to be visited:\n"
+                        available = 0
+                        claims = self._heard_claims(agent_index) if PLANNER_MODE == "llm" and LLM_CLAIM_TAGS else {}
                         for idx, target in enumerate(self.environment.target_locations):
                             if target.visited:
                                 pass
                                 #update_message += f"Target {idx} has been cleared, choose another target.\n"
 
                             elif not (target.target_type == TargetType.SEQUENTIAL and agent_index in target.visitors):
-                                update_message += f"Target {idx} ({self._type_text(target, agent_index)}): INCOMPLETE\n"
+                                available += 1
+                                update_message += f"Target {idx} ({self._type_text(target, agent_index)}): INCOMPLETE"
+                                if PLANNER_MODE == "llm" and LLM_CLAIM_TAGS and claims.get(idx):
+                                    update_message += " <- " + "; ".join(self._claim_text(*c) for c in claims[idx])
+                                update_message += "\n"
                                 if SHOW_TARGET_COORDS:
                                     distance = geo.point_distance(agent.location, target.get_location())
                                     update_message += (f"    Location: X={target.north_m:.1f}m, Y={target.east_m:.1f}m, "
                                                        f"{distance:.0f} meters away\n")
+                            elif LLM_SHOW_VISITED_OPEN and PLANNER_MODE == "llm":
+                                left = target.required_drones - len(target.visitors)
+                                update_message += (f"Target {idx} (Sequential): INCOMPLETE, but you have already visited it; "
+                                                   f"it needs {left} more drone{'s' if left != 1 else ''} other than you. "
+                                                   f"FLY {idx} is not available to you.\n")
+                        if LLM_SHOW_COMPLETED and PLANNER_MODE == "llm":
+                            update_message += self._completed_text(agent)
+                        if LLM_SHOW_VISITED_OPEN and PLANNER_MODE == "llm" and not available:
+                            update_message += ("Every incomplete target needs drones other than you. IDLE until your "
+                                               "teammates finish them, then RECALL.\n")
+                    if (PLANNER_MODE == "llm" and agent.recall_refused_round is not None
+                            and self.num_rounds - agent.recall_refused_round <= 1):
+                        update_message += ("\nYour RECALL was refused: targets are still incomplete. RECALL is only "
+                                           "accepted once every target is complete.\n")
 
                 else:
                     update_message += (
@@ -1350,6 +1531,100 @@ class AgentHandler:
         print(update_message)
         print("End AI prompt\n")
         return update_message
+
+    # LLM_CLAIM_TAGS: the tag in front of a drone's message, from what that drone knows.
+    #   [AT T: Joint, needs 1 more]        standing at an incomplete Joint target it has seen (whatever it chose)
+    #   [FLY T: Sequential, needs K more]  heading to a target it knows needs K more drones besides itself
+    #   [FLY T]  [IDLE]  [RECALL]
+    # followed by up to LLM_TAG_REPORTS other incomplete multi-drone targets it knows, e.g. "; 5 Sequential needs 2"
+    def _claim_tag(self, agent_index):
+        head = self._claim_head(agent_index)
+        own = re.match(r"(?:FLY|AT) (\d+)", head)
+        own = int(own.group(1)) if own else None
+        reports = []
+        for idx, t in enumerate(self.environment.target_locations):
+            if (idx == own or t.cleared or t.target_type == TargetType.EXCLUSIVE
+                    or not type_is_known(t, agent_index)):
+                continue
+            need = 2 if t.target_type == TargetType.JOINT else t.required_drones - len(t.visitors)
+            if need > 0:
+                reports.append(f"{idx} {t.target_type.value} needs {need}")
+        return "[" + "; ".join([head] + reports[:LLM_TAG_REPORTS]) + "]"
+
+    def _claim_head(self, agent_index):
+        agent, targets = self.agents[agent_index], self.environment.target_locations
+        for idx, t in enumerate(targets):
+            if (not t.cleared and t.target_type == TargetType.JOINT and type_is_known(t, agent_index)
+                    and geo.point_distance(agent.location, t.get_location()) < VISIT_RADIUS_METERS):
+                return f"AT {idx}: Joint, needs 1 more"
+        idx = agent.target_index
+        if agent.target_index == "Home":
+            return "RECALL"
+        if not (isinstance(idx, int) and idx >= 0):
+            return "IDLE"
+        t = targets[idx]
+        if type_is_known(t, agent_index) and t.target_type != TargetType.EXCLUSIVE:
+            more = 1 if t.target_type == TargetType.JOINT else max(0, t.required_drones - len(t.visitors) - 1)
+            if more:
+                return f"FLY {idx}: {t.target_type.value}, needs {more} more"
+        return f"FLY {idx}"
+
+    # LLM_CLAIM_TAGS: target -> [(teammate, rounds ago, "flying"/"waiting", more drones needed besides it)] from the
+    # tags of messages this drone receives (same reception rules as the TEAMMATE SAYS lines)
+    def _heard_claims(self, agent_index):
+        agent, claims = self.agents[agent_index], {}
+        if self.environment.comms_down:
+            return claims
+        for idx, teammate in enumerate(self.agents):
+            if idx == agent_index or teammate.comms_quality <= 0.0:
+                continue
+            if not (teammate.comms_distance == -1 or
+                    geo.geometric_mean_3d(*teammate.location, *agent.location) <= teammate.comms_distance):
+                continue
+            tag = re.match(r"\[([^\]]*)\]", str(teammate.displayed_message))
+            if not tag:
+                continue
+            ago = self.num_rounds - teammate.message_round if teammate.message_round is not None else 0
+            parts = tag.group(1).split("; ")
+            m = re.fullmatch(r"(FLY|AT) (\d+)(?:: \w+, needs (\d+) more)?", parts[0])
+            if m:
+                claims.setdefault(int(m.group(2)), []).append(
+                    (idx, ago, "waiting" if m.group(1) == "AT" else "flying", int(m.group(3) or 0)))
+            for part in parts[1:]:
+                r = re.fullmatch(r"(\d+) (Joint|Sequential) needs (\d+)", part)
+                if r:
+                    claims.setdefault(int(r.group(1)), []).append((idx, ago, "report " + r.group(2), int(r.group(3))))
+        return claims
+
+    @staticmethod
+    def _claim_text(who, ago, how, more):
+        when = "sent this round" if ago == 0 else "sent 1 round ago" if ago == 1 else f"sent {ago} rounds ago"
+        if how.startswith("report "):
+            return (f"teammate {who} reports it is {how[7:]} and needs {more} more drone{'s' if more != 1 else ''} "
+                    f"({when})")
+        if how == "waiting":
+            return f"teammate {who} is waiting here and needs {more} more drone{'s' if more != 1 else ''} ({when})"
+        if more:
+            return (f"teammate {who} is flying here; it needs {more} more drone{'s' if more != 1 else ''} besides "
+                    f"teammate {who} ({when})")
+        return f"teammate {who} is flying here ({when})"
+
+    # LLM_SHOW_COMPLETED: which targets are done, and whether this drone is standing at one of them
+    def _completed_text(self, agent):
+        targets = self.environment.target_locations
+        done = [idx for idx, t in enumerate(targets) if t.visited]
+        text = ""
+        if done:
+            text += f"Completed targets (nothing left to do there; do not fly to them): {', '.join(map(str, done))}\n"
+        here = [idx for idx, t in enumerate(targets)
+                if geo.point_distance(agent.location, t.get_location()) < VISIT_RADIUS_METERS]
+        for idx in here:
+            if targets[idx].visited:
+                text += f"You are at Target {idx}, which is already complete. Choose another target.\n"
+        heading = agent.target_index
+        if isinstance(heading, int) and heading >= 0 and targets[heading].visited and heading not in here:
+            text += f"Target {heading}, which you were heading to, has been completed. Choose another target.\n"
+        return text
 
     # Utility for certain styles of prompt
     def number_to_letters(self, n: int) -> str:
@@ -1524,6 +1799,13 @@ class AgentHandler:
     def _avg_message_chars(self, kind):
         attempted = kind == "attempted"
         total = sum(a.message_chars_attempted if attempted else a.message_chars_sent for a in self.agents)
+        count = sum(a.messages_attempted if attempted else a.messages_sent for a in self.agents)
+        return "" if not count else f"{total / count:.2f}"
+
+    # Average message size in bits: "attempted" = as written, "sent" = what went out after the size limit
+    def _avg_message_bits(self, kind):
+        attempted = kind == "attempted"
+        total = sum(a.message_bits_attempted if attempted else a.message_bits_sent for a in self.agents)
         count = sum(a.messages_attempted if attempted else a.messages_sent for a in self.agents)
         return "" if not count else f"{total / count:.2f}"
 

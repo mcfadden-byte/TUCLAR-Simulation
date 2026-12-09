@@ -523,6 +523,23 @@ def parse_args():
     parser.add_argument("--message-limit", type=_positive_int, default=None,
                         help="longest message (characters) a drone may send; default: no limit. Attempts over "
                              "the limit are counted in the summary log")
+    parser.add_argument("--message-encoding", choices=["binary", "text"], default=None,
+                        help="hybrid/htn codebook messages: compact bit string (binary) or the earlier plain text")
+    parser.add_argument("--llm-fixes", choices=["on", "off"], default=None,
+                        help="llm planner: all coordination fixes on or off (off = earlier behavior); the "
+                             "flags below override single fixes")
+    parser.add_argument("--llm-recall-rule", choices=["when_done", "any"], default=None,
+                        help="llm planner: refuse RECALL while targets are incomplete (when_done) or accept it (any)")
+    parser.add_argument("--llm-show-visited", choices=["on", "off"], default=None,
+                        help="llm planner: list Sequential targets this drone already visited, marked as needing others")
+    parser.add_argument("--llm-message-age", choices=["on", "off"], default=None,
+                        help="llm planner: show how many rounds ago each teammate message was sent")
+    parser.add_argument("--llm-claim-tags", choices=["on", "off"], default=None,
+                        help="llm planner: send each message with the drone's action in front and mark claimed targets")
+    parser.add_argument("--llm-show-completed", choices=["on", "off"], default=None,
+                        help="llm planner: list completed targets and say when a drone is standing at one")
+    parser.add_argument("--llm-guide", choices=["on", "off"], default=None,
+                        help="llm planner: coordination guidance in the system prompt")
     parser.add_argument("--message-overflow", choices=["truncate", "drop"], default=None,
                         help="what happens to an over-limit message: cut to the limit, or never delivered")
     parser.add_argument("--slot-rule", choices=["sector", "none"], default=None,
@@ -609,6 +626,26 @@ def apply_agent_settings(args):
         agent_mod.HTN_BACKEND = args.htn_backend
     if args.message_limit is not None:
         agent_mod.MESSAGE_MAX_CHARS = args.message_limit
+    if args.message_encoding is not None:
+        agent_mod.MESSAGE_ENCODING = args.message_encoding
+    if args.llm_fixes is not None:
+        on = args.llm_fixes == "on"
+        agent_mod.LLM_RECALL_RULE = "when_done" if on else "any"
+        agent_mod.LLM_SHOW_VISITED_OPEN = agent_mod.LLM_MESSAGE_AGE = agent_mod.LLM_COORDINATION_GUIDE = on
+        agent_mod.LLM_SHOW_COMPLETED = on
+        agent_mod.LLM_CLAIM_TAGS = on
+    if args.llm_recall_rule is not None:
+        agent_mod.LLM_RECALL_RULE = args.llm_recall_rule
+    if args.llm_show_visited is not None:
+        agent_mod.LLM_SHOW_VISITED_OPEN = args.llm_show_visited == "on"
+    if args.llm_message_age is not None:
+        agent_mod.LLM_MESSAGE_AGE = args.llm_message_age == "on"
+    if args.llm_claim_tags is not None:
+        agent_mod.LLM_CLAIM_TAGS = args.llm_claim_tags == "on"
+    if args.llm_show_completed is not None:
+        agent_mod.LLM_SHOW_COMPLETED = args.llm_show_completed == "on"
+    if args.llm_guide is not None:
+        agent_mod.LLM_COORDINATION_GUIDE = args.llm_guide == "on"
     if args.message_overflow is not None:
         agent_mod.MESSAGE_OVERFLOW = args.message_overflow
     if args.llm_framing is not None:
@@ -627,7 +664,10 @@ def apply_agent_settings(args):
         agent_mod.SHOW_OWN_LOCATION = agent_mod.SHOW_TARGET_COORDS = args.llm_sees_coords == "on"
     if args.comms_quality is not None:
         DRONE_OVERRIDES["comms_quality"] = args.comms_quality
-    print(f"Messages: limit={agent_mod.MESSAGE_MAX_CHARS}, overflow={agent_mod.MESSAGE_OVERFLOW}")
+    print(f"Messages: limit={agent_mod.MESSAGE_MAX_CHARS}, overflow={agent_mod.MESSAGE_OVERFLOW}, "
+          f"codebook encoding={agent_mod.MESSAGE_ENCODING}")
+    if agent_mod.PLANNER_MODE == "llm":
+        print(f"LLM-only fixes: {agent_mod.llm_fixes_label()}")
     if agent_mod.PLANNER_MODE in ("hybrid", "htn"):
         llm_on = agent_mod.HYBRID_USE_LLM and agent_mod.PLANNER_MODE != "htn"
         print(f"Hybrid pipeline: llm={'on' if llm_on else 'OFF'}, "
